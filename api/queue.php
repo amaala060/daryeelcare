@@ -1,6 +1,11 @@
 <?php
 header('Content-Type: application/json; charset=utf-8');
-require_once __DIR__ . '/../includes/includes/db.php';
+require_once __DIR__ . '/../includes/auth.php';
+require_once __DIR__ . '/../includes/db.php';
+
+if (function_exists('require_login')) {
+    require_login();
+}
 
 $method = $_SERVER['REQUEST_METHOD'];
 $rawInput = file_get_contents('php://input');
@@ -55,7 +60,6 @@ try {
             $data['notes'] = $notes;
         }
 
-        // Haddii ay jiraan tiirar kale oo NOT NULL ah oo aan lahayn default/null
         foreach ($cols as $field => $info) {
             if ($field === 'id' || array_key_exists($field, $data)) {
                 continue;

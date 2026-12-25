@@ -3,116 +3,118 @@ require_once __DIR__ . '/../../includes/auth.php';
 require_once __DIR__ . '/../../includes/db.php';
 require_once __DIR__ . '/../../includes/functions.php';
 
-if (function_exists('require_login')) {
+if (function_exists('require_role')) {
+    require_role('doctor');
+} elseif (function_exists('require_login')) {
     require_login();
 }
 
-$error   = '';
+$error = '';
 $success = '';
+$maxBytes = 5 * 1024 * 1024; // 5 MB
+$allowedMimes = [
+    'application/pdf' => 'pdf',
+    'image/jpeg'      => 'jpg',
+    'image/png'       => 'png',
+];
 
-function get_lab_columns($pdo, $conn): array {
-    $cols = [];
-    if (isset($pdo) && $pdo instanceof PDO) {
-        $stmt = $pdo->query("SHOW COLUMNS FROM `lab_results`");
-        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
-            $cols[] = $row['Field'];
-        }
-    } elseif (isset($conn) && $conn instanceof mysqli) {
-        $res = $conn->query("SHOW COLUMNS FROM `lab_results`");
-        if ($res) {
-            while ($row = $res->fetch_assoc()) {
-                $cols[] = $row['Field'];
-            }
-        }
-    }
-    return $cols;
+$uploadDir = realpath(__DIR__ . '/../../uploads');
+if ($uploadDir === false) {
+    $uploadDir = __DIR__ . '/../../uploads';
 }
 
-$columns = get_lab_columns($pdo ?? null, $conn ?? null);
+$currentUserId = (int)($_SESSION['user_id'] ?? 0);
 
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add_lab'])) {
-    $appointmentId = (int)($_POST['appointment_id'] ?? 0);
-    $patientId     = (int)($_POST['patient_id'] ?? 0);
-    $doctorId      = (int)($_POST['doctor_id'] ?? 0);
-    $testName      = trim($_POST['test_name'] ?? '');
-    $resultValue   = trim($_POST['result_value'] ?? '');
-    $notes         = trim($_POST['notes'] ?? '');
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    if (function_exists('check_csrf')) {
+        check_csrf();
+    }
 
-    if ($patientId <= 0 || $testName === '' || $resultValue === '') {
-        $error = 'Fadlan buuxi Patient ID, Test Name, iyo Result Value.';
+    $patientId = (int)($_POST['patient_id'] ?? 0);
+    $visitId   = (int)($_POST['visit_id'] ?? 0);
+    $notes     = trim((string)($_POST['notes'] ?? ''));
+
+    if ($patientId <= 0) {
+        $error = 'Fadlan geli Patient ID sax ah.';
+    } elseif (!isset($_FILES['lab_file']) || !is_array($_FILES['lab_file'])) {
+        $error = 'Fadlan dooro fayl shaybaar (Lab file).';
     } else {
-        $candidates = [
-            'appointment_id' => $appointmentId > 0 ? $appointmentId : null,
-            'patient_id'     => $patientId,
-            'doctor_id'      => $doctorId > 0 ? $doctorId : null,
-            'test_name'      => $testName,
-            'result_value'   => $resultValue,
-            'status'         => 'completed',
-            'notes'          => $notes !== '' ? $notes : null,
-        ];
+        $file = $_FILES['lab_file'];
 
-        $insertData = [];
-        foreach ($candidates as $col => $val) {
-            if (in_array($col, $columns, true)) {
-                $insertData[$col] = $val;
-            }
-        }
-
-        if (empty($insertData)) {
-            $error = 'Table-ka lab_results ma laha tiirar la aqoonsan karo.';
+        if ((int)($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+            $error = 'Upload-ku wuu fashilmay (error code: ' . (int)$file['error'] . ').';
+        } elseif ((int)($file['size'] ?? 0) <= 0 || (int)($file['size'] ?? 0) > $maxBytes) {
+            $error = 'Xajmiga faylka waa inuu ka yaraadaa ama la mid noqdaa 5MB.';
         } else {
-            try {
-                $colList = implode(', ', array_map(fn($c) => "`$c`", array_keys($insertData)));
+            $tmpPath = (string)$file['tmp_name'];
+            $finfo = new finfo(FILEINFO_MIME_TYPE);
+            $realMime = (string)$finfo->file($tmpPath);
 
-                if (isset($pdo) && $pdo instanceof PDO) {
-                    $placeholders = implode(', ', array_map(fn($c) => ":$c", array_keys($insertData)));
-                    $stmt = $pdo->prepare("INSERT INTO `lab_results` ($colList) VALUES ($placeholders)");
-                    $params = [];
-                    foreach ($insertData as $k => $v) {
-                        $params[":$k"] = $v;
-                    }
-                    $stmt->execute($params);
-                } elseif (isset($conn) && $conn instanceof mysqli) {
-                    $placeholders = implode(', ', array_fill(0, count($insertData), '?'));
-                    $stmt = $conn->prepare("INSERT INTO `lab_results` ($colList) VALUES ($placeholders)");
-                    if (!$stmt) {
-                        throw new RuntimeException($conn->error);
-                    }
-                    $types  = '';
-                    $values = [];
-                    foreach ($insertData as $v) {
-                        if (is_int($v)) {
-                            $types .= 'i';
-                        } else {
-                            $types .= 's';
+            if (!isset($allowedMimes[$realMime])) {
+                $error = 'Nooca faylka lama oggola. Kaliya PDF, JPG, ama PNG ayaa la aqbalayaa.';
+            } else {
+                $ext = $allowedMimes[$realMime];
+                $safeName = 'lab_' . bin2hex(random_bytes(16)) . '.' . $ext;
+                $targetPath = $uploadDir . DIRECTORY_SEPARATOR . $safeName;
+                $relativePath = 'uploads/' . $safeName;
+
+                if (!is_dir($uploadDir) || !move_uploaded_file($tmpPath, $targetPath)) {
+                    $error = 'Faylka laguma kaydin karin galka uploads/.';
+                } else {
+                    try {
+                        if (isset($pdo) && $pdo instanceof PDO) {
+                            $stmt = $pdo->prepare("
+                                INSERT INTO lab_results (patient_id, visit_id, uploaded_by, file_path, mime_type, notes, created_at)
+                                VALUES (:patient_id, :visit_id, :uploaded_by, :file_path, :mime_type, :notes, NOW())
+                            ");
+                            $stmt->execute([
+                                ':patient_id'  => $patientId,
+                                ':visit_id'    => $visitId > 0 ? $visitId : null,
+                                ':uploaded_by' => $currentUserId,
+                                ':file_path'   => $relativePath,
+                                ':mime_type'   => $realMime,
+                                ':notes'       => $notes,
+                            ]);
+                        } elseif (isset($conn) && $conn instanceof mysqli) {
+                            $visitVal = $visitId > 0 ? $visitId : null;
+                            $stmt = $conn->prepare("
+                                INSERT INTO lab_results (patient_id, visit_id, uploaded_by, file_path, mime_type, notes, created_at)
+                                VALUES (?, ?, ?, ?, ?, ?, NOW())
+                            ");
+                            $stmt->bind_param(
+                                'iiisss',
+                                $patientId,
+                                $visitVal,
+                                $currentUserId,
+                                $relativePath,
+                                $realMime,
+                                $notes
+                            );
+                            $stmt->execute();
+                            $stmt->close();
                         }
-                        $values[] = $v;
+                        $success = 'Natiijada shaybaarka si ammaan ah ayaa loo kaydiyay.';
+                    } catch (Throwable $e) {
+                        if (is_file($targetPath)) {
+                            @unlink($targetPath);
+                        }
+                        $error = 'Xogta database-ka laguma kaydin karin.';
                     }
-                    $stmt->bind_param($types, ...$values);
-                    if (!$stmt->execute()) {
-                        throw new RuntimeException($stmt->error);
-                    }
-                    $stmt->close();
                 }
-                $success = 'Natiijada shaybaarka waa la kaydiyay.';
-            } catch (Throwable $e) {
-                $error = 'Qalad ayaa dhacay: ' . $e->getMessage();
             }
         }
     }
 }
 
-$rows     = [];
-$orderCol = in_array('id', $columns, true) ? ' ORDER BY `id` DESC' : '';
-$sql      = "SELECT * FROM `lab_results`" . $orderCol;
-
+$results = [];
 if (isset($pdo) && $pdo instanceof PDO) {
-    $rows = $pdo->query($sql)->fetchAll(PDO::FETCH_ASSOC);
+    $stmt = $pdo->query("SELECT id, patient_id, visit_id, file_path, mime_type, notes, created_at FROM lab_results ORDER BY id DESC LIMIT 50");
+    $results = $stmt->fetchAll(PDO::FETCH_ASSOC);
 } elseif (isset($conn) && $conn instanceof mysqli) {
-    $res = $conn->query($sql);
+    $res = $conn->query("SELECT id, patient_id, visit_id, file_path, mime_type, notes, created_at FROM lab_results ORDER BY id DESC LIMIT 50");
     if ($res) {
-        while ($r = $res->fetch_assoc()) {
-            $rows[] = $r;
+        while ($row = $res->fetch_assoc()) {
+            $results[] = $row;
         }
     }
 }
@@ -120,74 +122,73 @@ if (isset($pdo) && $pdo instanceof PDO) {
 <!DOCTYPE html>
 <html lang="so">
 <head>
-  <meta charset="UTF-8">
-  <title>Lab Results - DaryeelCare</title>
-  <style>
-    body { font-family: Arial, sans-serif; margin: 20px; }
-    table { width: 100%; border-collapse: collapse; margin-top: 14px; }
-    th, td { border: 1px solid #999; padding: 8px; text-align: left; }
-    th { background: #f3f4f6; }
-    .ok { color: #15803d; font-weight: bold; }
-    .err { color: #b91c1c; font-weight: bold; }
-    form.add input { padding: 6px; margin-right: 6px; margin-bottom: 6px; }
-  </style>
+    <meta charset="UTF-8">
+    <title>Lab Results - DaryeelCare</title>
 </head>
 <body>
-  <h2>Lab Results (Natiijooyinka Shaybaarka)</h2>
-  <p>
-    <a href="visits.php">Doctor Visits</a> |
-    <a href="../admin/dashboard.php">Admin Dashboard</a>
-  </p>
+    <h2>Lab Results Upload</h2>
+    <p><a href="dashboard.php">Doctor Dashboard</a> | <a href="visits.php">Visits</a></p>
 
-  <?php if ($error !== ''): ?>
-    <p class="err"><?= htmlspecialchars($error) ?></p>
-  <?php endif; ?>
-  <?php if ($success !== ''): ?>
-    <p class="ok"><?= htmlspecialchars($success) ?></p>
-  <?php endif; ?>
+    <?php if ($error !== ''): ?>
+        <p style="color:red;"><?= htmlspecialchars($error, ENT_QUOTES, 'UTF-8') ?></p>
+    <?php endif; ?>
 
-  <form method="POST" class="add">
-    <input type="hidden" name="add_lab" value="1">
-    <input type="number" name="appointment_id" value="2" placeholder="Appointment ID">
-    <input type="number" name="patient_id" value="1" placeholder="Patient ID" required>
-    <input type="number" name="doctor_id" value="2" placeholder="Doctor ID">
-    <input type="text" name="test_name" placeholder="Test Name (e.g. CBC)" required>
-    <input type="text" name="result_value" placeholder="Result (e.g. Normal)" required>
-    <input type="text" name="notes" placeholder="Notes">
-    <button type="submit">Save Result</button>
-  </form>
+    <?php if ($success !== ''): ?>
+        <p style="color:green;"><?= htmlspecialchars($success, ENT_QUOTES, 'UTF-8') ?></p>
+    <?php endif; ?>
 
-  <table>
-    <thead>
-      <tr>
-        <th>ID</th>
-        <th>Appt #</th>
-        <th>Patient</th>
-        <th>Doctor</th>
-        <th>Test</th>
-        <th>Result</th>
-        <th>Status</th>
-        <th>Notes</th>
-      </tr>
-    </thead>
-    <tbody>
-      <?php if (empty($rows)): ?>
-        <tr><td colspan="8">Weli natiijo shaybaar lama gelin.</td></tr>
-      <?php else: ?>
-        <?php foreach ($rows as $r): ?>
-          <tr>
-            <td><?= htmlspecialchars((string)($r['id'] ?? '-')) ?></td>
-            <td><?= htmlspecialchars((string)($r['appointment_id'] ?? '-')) ?></td>
-            <td><?= htmlspecialchars((string)($r['patient_id'] ?? '-')) ?></td>
-            <td><?= htmlspecialchars((string)($r['doctor_id'] ?? '-')) ?></td>
-            <td><?= htmlspecialchars((string)($r['test_name'] ?? '-')) ?></td>
-            <td><?= htmlspecialchars((string)($r['result_value'] ?? '-')) ?></td>
-            <td><?= htmlspecialchars((string)($r['status'] ?? '-')) ?></td>
-            <td><?= htmlspecialchars((string)($r['notes'] ?? '-')) ?></td>
-          </tr>
-        <?php endforeach; ?>
-      <?php endif; ?>
-    </tbody>
-  </table>
+    <form method="POST" enctype="multipart/form-data">
+        <?php if (function_exists('csrf_field')) { csrf_field(); } ?>
+        <p>
+            <label>Patient ID:</label><br>
+            <input type="number" name="patient_id" required>
+        </p>
+        <p>
+            <label>Visit ID (ikhtiyaari):</label><br>
+            <input type="number" name="visit_id">
+        </p>
+        <p>
+            <label>Faylka (PDF, JPG, PNG - max 5MB):</label><br>
+            <input type="file" name="lab_file" accept=".pdf,.jpg,.jpeg,.png" required>
+        </p>
+        <p>
+            <label>Notes:</label><br>
+            <textarea name="notes" rows="3" cols="40"></textarea>
+        </p>
+        <button type="submit">Upload Lab Result</button>
+    </form>
+
+    <h3>Natiijooyinkii u dambeeyay</h3>
+    <table border="1" cellpadding="8" cellspacing="0">
+        <tr>
+            <th>#</th>
+            <th>Patient ID</th>
+            <th>Visit ID</th>
+            <th>Type</th>
+            <th>Notes</th>
+            <th>Date</th>
+            <th>File</th>
+        </tr>
+        <?php if (empty($results)): ?>
+            <tr><td colspan="7">Ma jiraan natiijooyin.</td></tr>
+        <?php else: ?>
+            <?php foreach ($results as $row): ?>
+                <tr>
+                    <td><?= (int)$row['id'] ?></td>
+                    <td><?= (int)$row['patient_id'] ?></td>
+                    <td><?= isset($row['visit_id']) ? (int)$row['visit_id'] : 0 ?></td>
+                    <td><?= htmlspecialchars((string)($row['mime_type'] ?? ''), ENT_QUOTES, 'UTF-8') ?></td>
+                    <td><?= htmlspecialchars((string)($row['notes'] ?? ''), ENT_QUOTES, 'UTF-8') ?></td>
+                    <td><?= htmlspecialchars((string)($row['created_at'] ?? ''), ENT_QUOTES, 'UTF-8') ?></td>
+                    <td>
+                        <?php $safeRel = basename((string)($row['file_path'] ?? '')); ?>
+                        <?php if ($safeRel !== ''): ?>
+                            <a href="../../uploads/<?= htmlspecialchars($safeRel, ENT_QUOTES, 'UTF-8') ?>" target="_blank">Fur</a>
+                        <?php endif; ?>
+                    </td>
+                </tr>
+            <?php endforeach; ?>
+        <?php endif; ?>
+    </table>
 </body>
 </html>
